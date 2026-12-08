@@ -20,6 +20,8 @@ import {
   PLAYER_RADIUS,
 } from './config.js';
 import { goalGeometry } from './physics.js';
+import { drawBallTrail, drawConfetti, shakeOffset } from './effects.js';
+import { celebrationJumpHeight } from './celebration.js';
 
 // Match clock: 1 real second is 1 match minute, shown as minutes:seconds.
 export function formatMatchClock(elapsedSeconds) {
@@ -199,8 +201,13 @@ function drawGoals(ctx) {
 
 // --- Players and ball ------------------------------------------------------
 
-function drawPlayer(ctx, player, isControlled, time) {
+function drawPlayer(ctx, player, isControlled, time, state) {
   const team = player.team;
+  // A celebrating scorer bounces; the shadow stays on the ground.
+  const jump = state && state.phase === 'goal'
+    ? celebrationJumpHeight(player, state.celebrationScorer || null, time)
+    : 0;
+  const drawY = player.y - jump;
   // Shadow.
   ctx.fillStyle = 'rgba(0,0,0,0.25)';
   ctx.beginPath();
@@ -212,14 +219,14 @@ function drawPlayer(ctx, player, isControlled, time) {
     ctx.strokeStyle = '#ffd23f';
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(player.x, player.y, PLAYER_RADIUS + 6, 0, Math.PI * 2);
+    ctx.arc(player.x, drawY, PLAYER_RADIUS + 6, 0, Math.PI * 2);
     ctx.stroke();
     const bob = Math.sin(time * 5) * 2;
     ctx.fillStyle = '#ffd23f';
     ctx.beginPath();
-    ctx.moveTo(player.x, player.y - PLAYER_RADIUS - 16 + bob);
-    ctx.lineTo(player.x - 7, player.y - PLAYER_RADIUS - 26 + bob);
-    ctx.lineTo(player.x + 7, player.y - PLAYER_RADIUS - 26 + bob);
+    ctx.moveTo(player.x, drawY - PLAYER_RADIUS - 16 + bob);
+    ctx.lineTo(player.x - 7, drawY - PLAYER_RADIUS - 26 + bob);
+    ctx.lineTo(player.x + 7, drawY - PLAYER_RADIUS - 26 + bob);
     ctx.closePath();
     ctx.fill();
   }
@@ -227,29 +234,29 @@ function drawPlayer(ctx, player, isControlled, time) {
   // Body: shirt circle with a darker ring, shorts, head.
   ctx.fillStyle = team.shirt;
   ctx.beginPath();
-  ctx.arc(player.x, player.y, PLAYER_RADIUS, 0, Math.PI * 2);
+  ctx.arc(player.x, drawY, PLAYER_RADIUS, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = team.shirtDark;
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(player.x, player.y, PLAYER_RADIUS, 0, Math.PI * 2);
+  ctx.arc(player.x, drawY, PLAYER_RADIUS, 0, Math.PI * 2);
   ctx.stroke();
   // Head.
   ctx.fillStyle = player.skinTone;
   ctx.beginPath();
-  ctx.arc(player.x, player.y - 4, 6.5, 0, Math.PI * 2);
+  ctx.arc(player.x, drawY - 4, 6.5, 0, Math.PI * 2);
   ctx.fill();
   // Hair.
   ctx.fillStyle = '#20160f';
   ctx.beginPath();
-  ctx.arc(player.x, player.y - 6, 6.5, Math.PI, Math.PI * 2);
+  ctx.arc(player.x, drawY - 6, 6.5, Math.PI, Math.PI * 2);
   ctx.fill();
   // Shirt number.
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 11px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(String(player.number), player.x, player.y + 6);
+  ctx.fillText(String(player.number), player.x, drawY + 6);
 
   // Stamina bar under the controlled player, and a tired player's puff.
   if (isControlled) {
@@ -263,6 +270,53 @@ function drawPlayer(ctx, player, isControlled, time) {
     roundRect(ctx, x, y, (width * player.stamina) / 100, 5, 2);
     ctx.fill();
   }
+}
+
+// The pass hint: a dotted line from the carrier to the receiver they would
+// reach, a pulsing ring on the receiver, and — for a through ball — a flag
+// on the space ahead of the runner the ball is played into.
+function drawPassTarget(ctx, state, time) {
+  const hint = state.passTarget;
+  if (!hint || !hint.receiver) return;
+  const carrier = state.controlledPlayer;
+  if (!carrier) return;
+  // The hint draws while the carrier has the ball, and while a through
+  // ball is in flight (a frozen scene poses exactly that moment).
+  if (state.ball.owner !== carrier && !state.throughTarget) return;
+  const target = hint.through && hint.point ? hint.point : hint.receiver;
+  const from = state.ball.owner === carrier ? carrier : state.ball;
+  ctx.save();
+  ctx.strokeStyle = hint.through ? '#7ee787' : 'rgba(255,210,63,0.85)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([2, 8]);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(from.x, from.y);
+  ctx.lineTo(target.x, target.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const pulse = 1 + Math.sin(time * 6) * 0.12;
+  ctx.strokeStyle = hint.through ? '#7ee787' : '#ffd23f';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(hint.receiver.x, hint.receiver.y, (PLAYER_RADIUS + 8) * pulse, 0, Math.PI * 2);
+  ctx.stroke();
+  if (hint.through && hint.point) {
+    ctx.fillStyle = '#7ee787';
+    ctx.beginPath();
+    ctx.moveTo(hint.point.x, hint.point.y - 22);
+    ctx.lineTo(hint.point.x - 7, hint.point.y - 32);
+    ctx.lineTo(hint.point.x + 7, hint.point.y - 32);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#7ee787';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(hint.point.x, hint.point.y - 22);
+    ctx.lineTo(hint.point.x, hint.point.y - 8);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function drawBall(ctx, ball) {
@@ -381,8 +435,8 @@ function drawTitleScreen(ctx, state, time) {
   ctx.fillText('Press ENTER or click to kick off', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 92);
   ctx.fillStyle = '#c8d3e0';
   ctx.font = '16px system-ui, sans-serif';
-  ctx.fillText('Move: WASD / arrows  •  Sprint: Shift  •  Pass: K or X  •  Shoot: Space or J', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 128);
-  ctx.fillText('Switch player: Tab or Q  •  Mouse: click to pass, click near the goal to shoot', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 152);
+  ctx.fillText('Move: WASD / arrows  •  Sprint: Shift  •  Pass: K or X  •  Through ball: Shift + K', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 128);
+  ctx.fillText('Shoot: Space or J  •  Switch player: Tab or Q  •  Mouse: click to pass, click near the goal to shoot', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 152);
   ctx.fillText('Pause: P  •  Mute: M  •  First to the final whistle wins', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 176);
   void state;
 }
@@ -469,15 +523,34 @@ export function drawFrame(ctx, state, time) {
 
   const excitement = state.phase === 'goal' ? 1 : 0;
   drawStands(ctx, excitement, time);
+
+  // The celebration's scorer, so the jump heights have a centre.
+  state.celebrationScorer = state.phase === 'goal'
+    ? state.players.find(
+      (player) => player.team === (state.lastScorer === 'home' ? state.teams.home : state.teams.away)
+        && player.slot === 4,
+    ) || null
+    : null;
+
+  // The pitch, players and ball ride the camera shake; the stands and the
+  // scoreboard stay put, so the picture jolts without the frame falling apart.
+  ctx.save();
+  if (state.shake > 0) {
+    const offset = shakeOffset(time, state.shake);
+    ctx.translate(offset.x, offset.y);
+  }
   drawPitch(ctx);
   drawGoals(ctx);
 
   // Players, furthest first so the ball carrier reads on top.
   const players = [...state.players].sort((a, b) => a.y - b.y);
   for (const player of players) {
-    drawPlayer(ctx, player, player === state.controlledPlayer, time);
+    drawPlayer(ctx, player, player === state.controlledPlayer, time, state);
   }
+  drawPassTarget(ctx, state, time);
+  drawBallTrail(ctx, state.ballTrail || []);
   drawBall(ctx, state.ball);
+  ctx.restore();
   drawScoreboard(ctx, state);
 
   if (state.phase === 'title') drawTitleScreen(ctx, state, time);
@@ -492,5 +565,10 @@ export function drawFrame(ctx, state, time) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(state.countdownText, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 20);
+  }
+
+  // Confetti falls over everything while the goal banner is up.
+  if (state.phase === 'goal' && state.confetti && state.confetti.length > 0) {
+    drawConfetti(ctx, state.confetti);
   }
 }

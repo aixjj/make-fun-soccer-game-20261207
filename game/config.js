@@ -42,6 +42,9 @@ export const BALL_STOP_SPEED = 6;
 // Kicks.
 export const PASS_SPEED = 520;
 export const SHOT_SPEED = 760;
+export const THROUGH_BALL_SPEED = 660; // a through ball is driven harder
+// than a pass to feet, so the runner meets it at full tilt
+export const THROUGH_BALL_LEAD = 120; // how far ahead of the runner it is played
 export const SHOT_MAX_RISE = 50; // lift (vertical speed) of a shot: a hard
 // shot climbs about 25 px off the ground and stays under the crossbar
 export const DRIBBLE_OFFSET = 20; // ball sits this far ahead of its carrier

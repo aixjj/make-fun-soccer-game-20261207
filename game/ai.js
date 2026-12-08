@@ -16,6 +16,7 @@ import {
   WALK_SPEED,
 } from './config.js';
 import { directionTo, distanceBetween } from './physics.js';
+import { chooseThroughBallReceiver, cutLaneTarget, planForwardRun } from './tactics.js';
 
 // A player's top speed, slower when their stamina is spent.
 export function playerTopSpeed(player, sprinting) {
@@ -84,23 +85,38 @@ export function choosePassReceiver(passer, teammates, aimDirection) {
 
 // Where a presser stands to tackle: close enough to the ball to win it,
 // but a body-width from the carrier, so they challenge the ball instead
-// of shoving the carrier backwards.
+// of shoving the carrier backwards — and 35° off the ball line toward the
+// goal, so they do not stand exactly on the pass the carrier is about to
+// play. A presser on the lane would smother every forward pass at the
+// carrier's feet; offset, they still win the ball if the carrier dawdles.
 export function pressContactPoint(carrier, ball) {
   const direction = directionTo(carrier.x, carrier.y, ball.x, ball.y);
+  const goal = attackGoalCentre(carrier.team);
+  const toGoal = directionTo(carrier.x, carrier.y, goal.x, goal.y);
+  const side = Math.sign(direction.x * toGoal.y - direction.y * toGoal.x) || 1;
+  const angle = Math.atan2(direction.y, direction.x) + side * 0.61;
   return {
-    x: carrier.x + direction.x * 40,
-    y: carrier.y + direction.y * 40,
+    x: carrier.x + Math.cos(angle) * 40,
+    y: carrier.y + Math.sin(angle) * 40,
   };
 }
 
-// Where a presser stands: goal-side of the carrier, close enough to force a
-// pass but not on top of the ball — a jockey, not a magnet.
+// Where a presser stands: goal-side of the carrier, close enough to force
+// a pass but not on top of the ball — a jockey, not a magnet. They stand
+// shoulder-to-shoulder with the carrier, 28px off the goal line: close
+// enough to win the ball if the carrier dawdles (steal reach is 32px),
+// but clear of the pass lane, so a forward pass played past them is not
+// smothered at the carrier's feet by a defender who was never beaten.
 export function jockeyTarget(carrier) {
   const goal = attackGoalCentre(carrier.team);
   const direction = directionTo(carrier.x, carrier.y, goal.x, goal.y);
+  // Perpendicular to the goal line, toward the nearer touchline, so the
+  // presser covers the carrier's shoulder instead of the lane.
+  const side = carrier.y < PITCH_CENTER_Y ? -1 : 1;
+  const perp = { x: -direction.y * side, y: direction.x * side };
   return {
-    x: carrier.x + direction.x * 55,
-    y: carrier.y + direction.y * 55,
+    x: carrier.x + direction.x * 20 + perp.x * 28,
+    y: carrier.y + direction.y * 20 + perp.y * 28,
   };
 }
 
@@ -151,11 +167,19 @@ export function updateGoalkeeper(keeper, ball, opponents, dt) {
 
 // A teammate without the ball: the closest one to the ball presses when the
 // other team has it; everyone else holds the shape, drifting goal-side.
-export function updateTeammate(player, teammates, opponents, ball, controlledPlayer, dt) {
+// justKicked is the player who kicked the ball last, while the cooldown
+// runs: they hold their shape and let the pass travel instead of chasing
+// their own pass down and cancelling it.
+export function updateTeammate(player, teammates, opponents, ball, controlledPlayer, dt, justKicked = null) {
   const ourTeamHasBall = ball.owner && ball.owner.team === player.team;
   const isClosestToBall = teammates
     .filter((mate) => mate.slot !== 0 && mate !== controlledPlayer)
     .every((mate) => distanceBetween(mate, ball) >= distanceBetween(player, ball));
+  if (justKicked === player && !ball.owner) {
+    const target = formationTarget(player, ball, player.team);
+    steerPlayerTowards(player, target.x, target.y, false, dt);
+    return;
+  }
   if (!ourTeamHasBall && isClosestToBall) {
     if (!ball.owner) {
       // A loose ball: the closest teammate runs in to claim it.
@@ -175,7 +199,16 @@ export function updateTeammate(player, teammates, opponents, ball, controlledPla
     return;
   }
   if (ourTeamHasBall && ball.owner === controlledPlayer) {
-    // Make a run: push upfield into space ahead of the ball.
+    // One designated runner darts toward the box to offer a through ball;
+    // the rest make a run upfield into space ahead of the ball.
+    const designated = teammates
+      .filter((mate) => mate.slot !== 0 && mate !== controlledPlayer)
+      .sort((a, b) => (b.x - a.x) * player.team.attackDirection)[0];
+    if (player === designated) {
+      const run = planForwardRun(player, player.team, opponents);
+      steerPlayerTowards(player, run.x, run.y, true, dt);
+      return;
+    }
     const target = formationTarget(player, ball, player.team);
     const push = 90 * player.team.attackDirection;
     steerPlayerTowards(player, target.x + push, target.y, false, dt);
@@ -224,7 +257,13 @@ export function updateOpponentCarrier(carrier, teammates, opponents, ball, dt) {
   if (pressed && Math.random() < 0.5) {
     const aim = directionTo(carrier.x, carrier.y, goal.x, goal.y);
     const receiver = choosePassReceiver(carrier, teammates, aim);
-    if (receiver) return { action: 'pass', receiver };
+    if (receiver) {
+      // About a third of the time the pass is a through ball, played into
+      // the space ahead of the runner instead of to their feet.
+      const through = Math.random() < 0.35
+        && chooseThroughBallReceiver(carrier, teammates, aim) === receiver;
+      return { action: 'pass', receiver, through };
+    }
   }
   // Dribble towards the goal, veering away from the nearest presser.
   let targetX = goal.x;
@@ -260,6 +299,27 @@ export function updateOpponentOffBall(player, teammates, opponents, ball, dt) {
       steerPlayerTowards(player, target.x, target.y, distanceBetween(player, target) > 120, dt);
     }
     return;
+  }
+  // The second-nearest presser cuts the passing lane instead of chasing the
+  // ball: they stand between the carrier and the carrier's most likely
+  // receiver, so a pass through them has to beat a body, not empty grass.
+  if (!ourTeamHasBall && ball.owner && ranked[1] === player) {
+    const goal = attackGoalCentre(ball.owner.team);
+    const aim = directionTo(ball.owner.x, ball.owner.y, goal.x, goal.y);
+    const likelyReceiver = choosePassReceiver(ball.owner, opponents, aim);
+    // Only cut the lane to a receiver upfield of the carrier — a back-pass
+    // to the keeper is no threat, and chasing it drags the cutter across
+    // the carrier's feet, where they smother every kick by accident.
+    const upfield = goal.x > ball.owner.x
+      ? likelyReceiver && likelyReceiver.x > ball.owner.x
+      : likelyReceiver && likelyReceiver.x < ball.owner.x;
+    if (upfield) {
+      const lane = cutLaneTarget(ball.owner, likelyReceiver);
+      // Walk, don't sprint, into the lane: a quick pass beats a cutter who
+      // is still getting there, a slow build-up finds them already set.
+      steerPlayerTowards(player, lane.x, lane.y, distanceBetween(player, lane) > 160, dt);
+      return;
+    }
   }
   const target = formationTarget(player, ball, player.team);
   steerPlayerTowards(player, target.x, target.y, false, dt);

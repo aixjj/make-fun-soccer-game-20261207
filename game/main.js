@@ -27,9 +27,19 @@ import {
   STAMINA_MAX,
   STAMINA_REGEN,
   STAMINA_SPRINT_DRAIN,
+  THROUGH_BALL_SPEED,
 } from './config.js';
 import { InputState } from './input.js';
 import { SoundBank } from './audio.js';
+import { chooseThroughBallReceiver, leadPointFor } from './tactics.js';
+import {
+  clearBallTrail,
+  makeBallTrail,
+  makeConfetti,
+  pushBallTrailPoint,
+  updateConfetti,
+} from './effects.js';
+import { updateCelebrationRunners } from './celebration.js';
 import {
   attackGoalCentre,
   choosePassReceiver,
@@ -115,8 +125,22 @@ function makeState() {
     keeperHoldTime: 0, // how long a goalkeeper has held the ball
     possessionShield: 0, // seconds after a kick-off or a possession change
     // during which nobody can steal — the new carrier gets a touch first
+    lastKicker: null, // who kicked the ball last, and how long they must
+    kickCooldown: 0, // let it travel: a passer who could trap their own
+    // pass at their feet would cancel every pass before it left them
+    kickGrace: 0, // For the first 0.06s after a kick, opponents cannot
+    // touch the ball at all: the kicker's body shields the first touch of
+    // the pass, so a defender draped over the carrier cannot smother every
+    // forward pass at the carrier's feet. The counter to a press is the
+    // pass; the counter to dawdling is the tackle — not both at once.
     frozen: false, // screenshot scenes freeze the action
     time: 0, // render clock (frozen scenes hold it still)
+    passTarget: null, // the pass the controlled carrier would play now:
+    // { receiver, through, point } — drawn as a hint, never a promise
+    throughTarget: null, // a through ball in flight: { receiver, point }
+    ballTrail: makeBallTrail(), // fading spots behind a flying ball
+    confetti: [], // goal celebration flakes, made when a goal goes in
+    shake: 0, // camera shake left over from the last big moment
   };
 }
 
@@ -176,6 +200,14 @@ function resetForKickoff(kickingOffTeam) {
   state.ball.owner = taker;
   state.ball.spin = 0;
   state.possessionShield = 1.2; // let the kick-off taker settle before the press
+  state.passTarget = null;
+  state.throughTarget = null;
+  state.confetti = [];
+  state.shake = 0;
+  state.lastKicker = null;
+  state.kickCooldown = 0;
+  state.kickGrace = 0;
+  clearBallTrail(state.ballTrail);
   if (kickingOffTeam === HOME_TEAM) state.controlledPlayer = taker;
 }
 
@@ -183,6 +215,16 @@ function startCountdown(text, seconds = 1.1) {
   state.phase = 'countdown';
   state.countdownText = text;
   state.countdownTimer = seconds;
+}
+
+// Every kick in the game goes through here: the ball is kicked, and the
+// kicker is barred from trapping it for half a second, so a pass travels
+// to its receiver instead of being cancelled at the passer's own feet.
+function kickFrom(kicker, fromX, fromY, direction, speed, lift = 0) {
+  kickBall(state.ball, fromX, fromY, direction, speed, lift);
+  state.lastKicker = kicker;
+  state.kickCooldown = 0.5;
+  state.kickGrace = 0.09;
 }
 
 // A goal has been scored in the goal the ball entered ('left' or 'right'):
@@ -196,6 +238,8 @@ function onGoal(goalSide) {
   state.goalTimer = 2.6;
   state.ball.vx *= 0.1;
   state.ball.vy *= 0.1;
+  state.confetti = makeConfetti(170, CANVAS_WIDTH, CANVAS_HEIGHT);
+  state.shake = 7; // the camera jolts as the net ripples
   sounds.playGoalCheer();
   sounds.playWhistle([0.35, 0.35]);
 }
@@ -206,8 +250,24 @@ function onGoal(goalSide) {
 // that line receives it, and the ball is kicked at the receiver — never
 // blindly forward into the defender standing in the lane. With nobody
 // ahead, the nearest teammate gets a safe back-pass instead of the move dying.
-function passBall(carrier, aimDirection) {
+// A through ball (through = true) is driven harder into the space ahead of
+// the runner, so they meet it at full tilt instead of waiting for it.
+function passBall(carrier, aimDirection, through = false) {
   const mates = state.players.filter((player) => player.team === carrier.team);
+  if (through) {
+    const runner = chooseThroughBallReceiver(carrier, mates, aimDirection);
+    if (runner) {
+      const point = leadPointFor(runner, carrier);
+      const aim = directionTo(carrier.x, carrier.y, point.x, point.y);
+      kickFrom(carrier, carrier.x, carrier.y, aim, THROUGH_BALL_SPEED, 0);
+      state.throughTarget = { receiver: runner, point };
+      sounds.playPass();
+      if (carrier === state.controlledPlayer) state.controlledPlayer = runner;
+      return;
+    }
+    // Nobody is running: a through ball with no runner falls back to a
+    // pass to feet instead of dying at the carrier's boots.
+  }
   let receiver = choosePassReceiver(carrier, mates, aimDirection);
   if (!receiver) {
     receiver = mates
@@ -216,7 +276,7 @@ function passBall(carrier, aimDirection) {
     if (!receiver) return;
   }
   const aim = directionTo(carrier.x, carrier.y, receiver.x, receiver.y);
-  kickBall(state.ball, carrier.x, carrier.y, aim, PASS_SPEED, 0);
+  kickFrom(carrier, carrier.x, carrier.y, aim, PASS_SPEED, 0);
   sounds.playPass();
   if (carrier === state.controlledPlayer) {
     // Control follows the pass, as in a real team move.
@@ -234,16 +294,17 @@ function shootBall(shooter, aimPoint = null) {
   };
   const direction = directionTo(shooter.x, shooter.y, target.x, target.y);
   const lift = 20 + Math.random() * (SHOT_MAX_RISE - 20);
-  kickBall(state.ball, shooter.x, shooter.y, direction, SHOT_SPEED, lift);
+  kickFrom(shooter, shooter.x, shooter.y, direction, SHOT_SPEED, lift);
   if (shooter.team === HOME_TEAM) state.stats.shotsHome += 1;
   else state.stats.shotsAway += 1;
   sounds.playKick(1);
 }
 
-// The nearest outfield teammate to the ball becomes the controlled player.
+// The nearest outfield teammate to the ball becomes the controlled player
+// — never the player already controlled, or the switch would change nothing.
 function switchToNearestTeammate() {
   const mates = state.players.filter(
-    (player) => player.team === HOME_TEAM && player.slot !== 0,
+    (player) => player.team === HOME_TEAM && player.slot !== 0 && player !== state.controlledPlayer,
   );
   mates.sort((a, b) => distanceBetween(a, state.ball) - distanceBetween(b, state.ball));
   if (mates[0]) state.controlledPlayer = mates[0];
@@ -272,11 +333,12 @@ function updateControlledPlayer(dt) {
   if (sprinting && move) player.stamina = Math.max(0, player.stamina - STAMINA_SPRINT_DRAIN * dt);
   else player.stamina = Math.min(STAMINA_MAX, player.stamina + STAMINA_REGEN * dt);
 
-  // Keyboard pass / shoot.
+  // Keyboard pass / shoot. Holding Shift while passing plays a through
+  // ball into the runner's path instead of a pass to feet.
   if (hasBall) {
     if (input.wasAnyPressed(['k', 'x'])) {
       const aim = move || player.facing;
-      passBall(player, aim);
+      passBall(player, aim, input.isSprinting());
       state.idleCarrierTime = 0;
     } else if (input.wasAnyPressed([' ', 'j'])) {
       shootBall(player);
@@ -354,9 +416,14 @@ function updatePossession(dt) {
   }
   // A loose ball: the first player to reach it traps it, if it is slow
   // enough to control — a pass arrives gentle enough to trap, a shot does
-  // not; a fast ball deflects off them instead.
+  // not; a fast ball deflects off them instead. The player who just kicked
+  // it cannot trap it until the cooldown clears, or every pass would be
+  // cancelled at the passer's own feet.
   const ballSpeed = Math.hypot(ball.vx, ball.vy);
   for (const player of state.players) {
+    if (player === state.lastKicker && state.kickCooldown > 0) continue;
+    // During the kick grace, opponents cannot touch the ball at all.
+    if (state.kickGrace > 0 && state.lastKicker && player.team !== state.lastKicker.team) continue;
     if (ballSpeed < 560 && tryTrapBall(player, ball)) {
       state.possessionShield = 0.4;
       if (player.team === HOME_TEAM && player.slot !== 0) state.controlledPlayer = player;
@@ -395,15 +462,47 @@ function updatePlay(dt) {
   const ball = state.ball;
   state.elapsed += dt;
   state.possessionShield = Math.max(0, state.possessionShield - dt);
+  state.kickCooldown = Math.max(0, state.kickCooldown - dt);
+  state.kickGrace = Math.max(0, state.kickGrace - dt);
 
   updateControlledPlayer(dt);
 
+  // The pass hint: while the controlled carrier has the ball, show who the
+  // next pass would reach — a through ball's runner and the space ahead of
+  // them when Shift is held. The hint is drawn, never forced: the pass
+  // itself still picks the receiver when the key is pressed.
+  const carrier = state.controlledPlayer;
+  if (ball.owner === carrier) {
+    const aim = input.moveDirection() || carrier.facing;
+    const mates = state.players.filter((player) => player.team === carrier.team);
+    if (input.isSprinting()) {
+      const runner = chooseThroughBallReceiver(carrier, mates, aim);
+      state.passTarget = runner
+        ? { receiver: runner, through: true, point: leadPointFor(runner, carrier) }
+        : null;
+    } else {
+      const receiver = choosePassReceiver(carrier, mates, aim);
+      state.passTarget = receiver ? { receiver, through: false, point: null } : null;
+    }
+  } else {
+    state.passTarget = null;
+  }
+
   for (const player of state.players) {
     if (player === state.controlledPlayer) continue;
-    if (player.slot === 0) {
+    // A through ball in flight: its runner sprints onto the space ahead,
+    // not toward the ball's current spot.
+    if (state.throughTarget && player === state.throughTarget.receiver && !ball.owner) {
+      const target = state.throughTarget.point;
+      const direction = directionTo(player.x, player.y, target.x, target.y);
+      const speed = playerTopSpeed(player, true);
+      player.vx = direction.x * speed;
+      player.vy = direction.y * speed;
+      player.facing = direction;
+    } else if (player.slot === 0) {
       updateGoalkeeper(player, ball, state.players.filter((p) => p.team !== player.team), dt);
     } else if (player.team === HOME_TEAM) {
-      const decision = updateTeammate(player, state.players.filter((p) => p.team === HOME_TEAM), state.players.filter((p) => p.team === AWAY_TEAM), ball, state.controlledPlayer, dt);
+      const decision = updateTeammate(player, state.players.filter((p) => p.team === HOME_TEAM), state.players.filter((p) => p.team === AWAY_TEAM), ball, state.controlledPlayer, dt, state.kickCooldown > 0 ? state.lastKicker : null);
       if (decision && decision.action === 'pass') {
         passBall(player, directionTo(player.x, player.y, attackGoalCentre(player.team).x, attackGoalCentre(player.team).y));
       }
@@ -418,8 +517,15 @@ function updatePlay(dt) {
           : (Math.random() * 2 - 1) * (GOAL_MOUTH / 2 - 16);
         shootBall(player, { x: goal.x, y: goal.y + spread });
       } else if (decision.action === 'pass' && decision.receiver) {
-        const aim = directionTo(player.x, player.y, decision.receiver.x, decision.receiver.y);
-        kickBall(ball, player.x, player.y, aim, PASS_SPEED, 0);
+        if (decision.through) {
+          const point = leadPointFor(decision.receiver, player);
+          const aim = directionTo(player.x, player.y, point.x, point.y);
+          kickFrom(player, player.x, player.y, aim, THROUGH_BALL_SPEED, 0);
+          state.throughTarget = { receiver: decision.receiver, point };
+        } else {
+          const aim = directionTo(player.x, player.y, decision.receiver.x, decision.receiver.y);
+          kickFrom(player, player.x, player.y, aim, PASS_SPEED, 0);
+        }
         sounds.playPass();
       }
     } else {
@@ -444,9 +550,16 @@ function updatePlay(dt) {
   }
 
   updatePossession(dt);
+  if (ball.owner) state.throughTarget = null; // someone trapped the ball
   if (!ball.owner) {
     const goalSide = rollBall(ball, dt);
     if (goalSide) onGoal(goalSide);
+    // A fast loose ball leaves a fading trail; a slow one or a dribble
+    // does not.
+    if (Math.hypot(ball.vx, ball.vy) > 300) pushBallTrailPoint(state.ballTrail, ball.x, ball.y);
+    else if (state.ballTrail.length > 0) state.ballTrail.shift();
+  } else {
+    clearBallTrail(state.ballTrail);
   }
 
   // A goalkeeper who claims the ball clears it upfield instead of
@@ -463,7 +576,7 @@ function updatePlay(dt) {
       const aim = target
         ? directionTo(keeper.x, keeper.y, target.x, target.y)
         : directionTo(keeper.x, keeper.y, attackGoalCentre(keeper.team).x, attackGoalCentre(keeper.team).y);
-      kickBall(ball, keeper.x, keeper.y, aim, 450, 120);
+      kickFrom(keeper, keeper.x, keeper.y, aim, 450, 120);
       sounds.playKick(0.8);
     }
   } else {
@@ -515,47 +628,77 @@ function applyScene() {
     state.phase = 'countdown';
     state.countdownText = 'KICK OFF';
   } else if (scene === 'attack') {
-    // Ember Foxes pressing the Tide Herons' box: the number 9 has the ball
-    // on the edge of the area, the keeper set, defenders closing in.
+    // A through ball in flight: the number 9 has just split the defence
+    // and the winger is sprinting onto the space ahead of them, the pass
+    // hint showing the run; the keeper is set and two defenders are beaten.
     resetForKickoff(HOME_TEAM);
     state.phase = 'play';
+    if (!params.get('score')) state.score = { home: 1, away: 0 };
+    if (!params.get('time')) state.elapsed = 34.2;
     const striker = state.players.find((p) => p.team === HOME_TEAM && p.slot === 4);
-    striker.x = PITCH.x + PITCH.width - 260;
-    striker.y = PITCH_CENTER_Y - 60;
+    striker.x = PITCH.x + PITCH.width - 380;
+    striker.y = PITCH_CENTER_Y - 56;
     striker.facing = { x: 1, y: 0.2 };
-    state.controlledPlayer = striker;
-    state.ball.owner = striker;
-    const spot = dribbleBallPosition(striker);
-    state.ball.x = spot.x;
-    state.ball.y = spot.y;
     const winger = state.players.find((p) => p.team === HOME_TEAM && p.slot === 3);
-    winger.x = PITCH.x + PITCH.width - 380;
-    winger.y = PITCH_CENTER_Y + 150;
+    winger.x = PITCH.x + PITCH.width - 250;
+    winger.y = PITCH_CENTER_Y + 120;
+    winger.facing = { x: 1, y: -0.3 };
+    state.controlledPlayer = winger;
+    const leadPoint = leadPointFor(winger, striker);
+    state.passTarget = { receiver: winger, through: true, point: leadPoint };
+    state.throughTarget = { receiver: winger, point: leadPoint };
+    state.ball.owner = null;
+    state.ball.x = (striker.x + leadPoint.x) / 2;
+    state.ball.y = (striker.y + leadPoint.y) / 2;
+    const ballAim = directionTo(state.ball.x, state.ball.y, leadPoint.x, leadPoint.y);
+    state.ball.vx = ballAim.x * 620;
+    state.ball.vy = ballAim.y * 620;
+    state.ballTrail = [
+      { x: striker.x + 30, y: striker.y + 8 },
+      { x: striker.x + 60, y: striker.y + 18 },
+      { x: striker.x + 90, y: striker.y + 28 },
+      { x: striker.x + 120, y: striker.y + 38 },
+      { x: state.ball.x - 20, y: state.ball.y - 8 },
+    ];
     const keeper = state.players.find((p) => p.team === AWAY_TEAM && p.slot === 0);
     keeper.x = PITCH.x + PITCH.width - PLAYER_RADIUS - 10;
     keeper.y = PITCH_CENTER_Y + 24;
     const defender = state.players.find((p) => p.team === AWAY_TEAM && p.slot === 1);
-    defender.x = striker.x + 60;
-    defender.y = striker.y - 46;
+    defender.x = striker.x + 50;
+    defender.y = striker.y - 60;
     const defender2 = state.players.find((p) => p.team === AWAY_TEAM && p.slot === 2);
     defender2.x = striker.x + 90;
-    defender2.y = striker.y + 70;
+    defender2.y = striker.y + 80;
   } else if (scene === 'goal') {
-    // The ball is in the net, the scorer wheels away, the crowd is up.
+    // The ball is in the net, the scorer wheels away, the crowd is up,
+    // confetti is falling and the teammates are running in to mob them.
     resetForKickoff(HOME_TEAM);
     state.phase = 'goal';
     state.lastScorer = 'home';
     state.goalTimer = 2.6;
+    if (!params.get('score')) state.score = { home: 2, away: 0 };
+    if (!params.get('time')) state.elapsed = 67.75;
     state.ball.owner = null;
     state.ball.x = PITCH.x + PITCH.width + GOAL_DEPTH - BALL_RADIUS - 2;
     state.ball.y = PITCH_CENTER_Y - 20;
     state.ball.vx = 0;
     state.ball.vy = 0;
+    state.confetti = makeConfetti(170, CANVAS_WIDTH, CANVAS_HEIGHT);
+    // Let the confetti fall for a fixed 1.2 s so the frozen frame shows it
+    // over the pitch, not still above the stands.
+    for (let i = 0; i < 72; i++) updateConfetti(state.confetti, 1 / 60, 1.6 + i / 60);
+    state.shake = 0;
     const scorer = state.players.find((p) => p.team === HOME_TEAM && p.slot === 4);
     scorer.x = PITCH.x + PITCH.width - 190;
     scorer.y = PITCH_CENTER_Y - 120;
     scorer.facing = { x: -1, y: -0.4 };
     state.controlledPlayer = scorer;
+    const winger = state.players.find((p) => p.team === HOME_TEAM && p.slot === 3);
+    winger.x = scorer.x - 90;
+    winger.y = scorer.y + 80;
+    const midfielder = state.players.find((p) => p.team === HOME_TEAM && p.slot === 2);
+    midfielder.x = scorer.x - 150;
+    midfielder.y = scorer.y - 40;
     const keeper = state.players.find((p) => p.team === AWAY_TEAM && p.slot === 0);
     keeper.x = PITCH.x + PITCH.width - PLAYER_RADIUS - 8;
     keeper.y = PITCH_CENTER_Y + 60;
@@ -564,6 +707,7 @@ function applyScene() {
     resetForKickoff(HOME_TEAM);
     state.phase = 'fulltime';
     state.elapsed = MATCH_SECONDS;
+    if (!params.get('score')) state.score = { home: 2, away: 1 };
     state.stats = { shotsHome: 6, shotsAway: 4 };
     state.ball.owner = null;
     state.ball.x = PITCH_CENTER_X;
@@ -604,6 +748,21 @@ function frame(timestamp) {
         }
       } else if (state.phase === 'goal') {
         state.goalTimer -= dt;
+        // The celebration plays out while the banner is up: confetti falls,
+        // the scorers mob each other, and the camera settles.
+        updateConfetti(state.confetti, dt, state.time);
+        updateCelebrationRunners(state, dt);
+        const scoringTeam = state.lastScorer === 'home' ? HOME_TEAM : AWAY_TEAM;
+        for (const player of state.players) {
+          // Only the scorers move during the celebration; everyone else
+          // stands still instead of sliding on a stale velocity.
+          if (player.team !== scoringTeam || player.slot === 0) {
+            player.vx = 0;
+            player.vy = 0;
+          }
+          movePlayer(player, dt);
+        }
+        state.shake = Math.max(0, state.shake - dt * 14);
         if (state.goalTimer <= 0) {
           const concedingTeam = state.lastScorer === 'home' ? AWAY_TEAM : HOME_TEAM;
           resetForKickoff(concedingTeam);
