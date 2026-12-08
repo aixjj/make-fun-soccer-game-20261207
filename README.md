@@ -28,7 +28,8 @@ from any static file server — every script lives under `game/`.
 | --- | --- |
 | WASD / arrow keys | Move the controlled player (gold ring + marker) |
 | Shift | Sprint (drains stamina, shown under the player) |
-| K / X | Pass to the best-placed teammate in your aim direction |
+| K / X | Pass to the best-placed teammate in your aim direction (a dotted line and ring show who it will reach) |
+| Shift + K / X | Through ball: driven into the space ahead of a runner, for them to meet at full tilt |
 | Space / J | Shoot at the goal (shots rise; aim with your movement) |
 | Tab / Q | Switch to the teammate nearest the ball |
 | Mouse click | Click to pass towards the spot; click near the goal to shoot there |
@@ -43,10 +44,16 @@ from any static file server — every script lives under `game/`.
   ball and rushes out to smother loose balls.
 - Passing, pressing, shooting and stamina that reward shaping a move: AI
   teammates hold a shape and make runs, the two nearest opponents press the
-  carrier, and a carrier who is pressed passes or shoots.
+  carrier, and a carrier who is pressed passes or shoots. A through ball
+  (Shift + K) is driven into the space ahead of a runner, the designated
+  runner darts toward the box to offer one, and the second presser cuts the
+  passing lane instead of chasing the ball — so a move has to beat a body,
+  not empty grass. A dotted line and a ring show who the next pass will
+  reach before it is played.
 - Feel: passes travel, shots rise off the ground with a motion trail, the ball
   bounces off posts and touchlines, and the crowd jumps and roars on a goal,
-  with a goal banner and a whistle.
+  with a goal banner, confetti, a camera shake, and the scorers running in
+  to celebrate, plus a whistle.
 - A scoreboard (team names, score, match clock) and a match that can end:
   kick-off, goals, and a full-time screen with the final score and shots on
   target, then a restart.
@@ -58,8 +65,8 @@ The game takes `?scene=` URL parameters that pose a frozen moment for
 screenshots, with optional `&score=1-0` and `&time=87:32`:
 
 - `?scene=kickoff` — both teams lined up for kick-off, 0–0, 00:00
-- `?scene=attack` — the Ember Foxes pressing the box, about to shoot
-- `?scene=goal` — the ball in the net, GOAL! banner, crowd on its feet
+- `?scene=attack` — a through ball in flight to a winger sprinting onto it, pass hint showing the run
+- `?scene=goal` — the ball in the net, GOAL! banner, confetti falling, scorers celebrating, crowd on its feet
 - `?scene=fulltime` — the full-time panel with the final score
 
 ## Layout
@@ -68,6 +75,9 @@ screenshots, with optional `&score=1-0` and `&time=87:32`:
 game/
   index.html   the page: canvas, controls, one module script
   main.js      state, main loop, passing/shooting, screenshot scenes
+  tactics.js   through balls, forward runs, passing-lane cuts
+  celebration.js  goal celebrations: runners and jump heights
+  effects.js   ball trail, confetti, camera shake
   config.js    every tunable number: pitch, teams, speeds, match length
   input.js     keyboard + mouse state
   physics.js   movement, collisions, goal detection
