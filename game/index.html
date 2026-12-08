@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sunset Strikers — a 90-second football friendly</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #141a24;
+    min-height: 100%;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #e8eef5;
+  }
+  h1 {
+    font-size: 20px;
+    margin: 14px 0 4px;
+    letter-spacing: 0.04em;
+  }
+  h1 span { color: #ffd23f; }
+  p.hint {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: #9fb0c3;
+  }
+  canvas {
+    display: block;
+    width: min(1280px, 96vw);
+    height: auto;
+    border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+    cursor: crosshair;
+    background: #379237;
+  }
+  p.controls {
+    margin: 10px 0 16px;
+    font-size: 13px;
+    color: #9fb0c3;
+    text-align: center;
+    max-width: 1280px;
+  }
+  p.controls b { color: #e8eef5; }
+</style>
+</head>
+<body>
+  <h1>⚽ SUNSET <span>STRIKERS</span></h1>
+  <p class="hint">Ember Foxes vs Tide Herons — a 90-second friendly under the sunset</p>
+  <canvas id="game" width="1280" height="720"></canvas>
+  <p class="controls">
+    <b>Move</b> WASD / arrows &nbsp;·&nbsp; <b>Sprint</b> Shift &nbsp;·&nbsp;
+    <b>Pass</b> K / X &nbsp;·&nbsp; <b>Shoot</b> Space / J &nbsp;·&nbsp;
+    <b>Switch player</b> Tab / Q &nbsp;·&nbsp; <b>Mouse</b> click to pass, click near the goal to shoot<br>
+    <b>Pause</b> P &nbsp;·&nbsp; <b>Mute</b> M &nbsp;·&nbsp; <b>Play again</b> R after full time
+  </p>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
